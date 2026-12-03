@@ -28,7 +28,7 @@ except Exception:
     croniter = None
     CRONITER_AVAILABLE = False
 
-APP_VERSION = "v1.8.2"
+APP_VERSION = "v1.8.3"
 
 app = Flask(__name__)
 app.secret_key = os.getenv("SECRET_KEY", "autoiso-v2-secret-key")
@@ -95,6 +95,10 @@ DEFAULT_TRANSFER_SIZE_CD2_PASSWORD = os.getenv("TRANSFER_SIZE_CD2_PASSWORD", "")
 # CD2 内部文件树路径（用于 GetSubFiles forceRefresh）。若留空则由监控路径自动推断（去掉 /CloudNAS 前缀），
 # 但推断未必准确：CD2 给挂载起的别名 / 文件树结构和容器挂载点无必然对应关系，建议显式填写。
 DEFAULT_TRANSFER_SIZE_CD2_REFRESH_PATH = os.getenv("TRANSFER_SIZE_CD2_REFRESH_PATH", "")
+# 子目录附加自定义标签规则（格式：子目录名:标签文本，多个用分号或换行分隔，如 特效字幕:[特效字幕]）
+DEFAULT_TRANSFER_SIZE_SUBDIR_TAGS = os.getenv("TRANSFER_SIZE_SUBDIR_TAGS", "")
+# 命中子目录规则的文件改完名后，是否自动移出到监控目录根部
+DEFAULT_TRANSFER_SIZE_SUBDIR_MOVE_OUT = os.getenv("TRANSFER_SIZE_SUBDIR_MOVE_OUT", "0")
 SIZE_SUFFIX_IDEMPOTENT_RE = re.compile(
     r'[\[\【\(\{「\<][\s]*[0-9]+(?:\.[0-9]+)?[\s]*(?:MB|GB|TB|PB)[\s]*[\]\】\)\}」\>]',
     re.IGNORECASE,
@@ -650,6 +654,47 @@ def get_transfer_size_cd2_password():
 
 def get_transfer_size_cd2_refresh_path():
     return (get_setting("transfer_size_cd2_refresh_path") or DEFAULT_TRANSFER_SIZE_CD2_REFRESH_PATH).strip()
+
+
+def get_transfer_size_subdir_tags():
+    """转存补大小：子目录附加自定义标签规则原始字符串。格式：子目录名:标签文本（分号或换行分隔）"""
+    return (get_setting("transfer_size_subdir_tags") or DEFAULT_TRANSFER_SIZE_SUBDIR_TAGS).strip()
+
+
+def parse_transfer_size_subdir_tags(raw=None):
+    """解析子目录标签规则，返回 {子目录名: 标签文本}。
+
+    支持分号（英文 ; / 中文 ；）或换行分隔；每条按第一个冒号（英文 : / 中文 ：）拆分，
+    避免标签文本里自带冒号时被截断。忽略路径分隔符与空项。
+    """
+    text = get_transfer_size_subdir_tags() if raw is None else (raw or "")
+    rules = {}
+    for chunk in re.split(r"[;；\r\n]+", text):
+        item = chunk.strip()
+        if not item:
+            continue
+        sep_idx = -1
+        for sep in (":", "："):
+            idx = item.find(sep)
+            if idx > 0 and (sep_idx < 0 or idx < sep_idx):
+                sep_idx = idx
+        if sep_idx <= 0:
+            continue
+        subdir = item[:sep_idx].strip().strip("/\\")
+        tag = item[sep_idx + 1:].strip()
+        # 仅匹配监控目录下的一级子目录，防止误填多级或上级路径
+        if not subdir or not tag or "/" in subdir or "\\" in subdir or subdir in (".", ".."):
+            continue
+        rules[subdir] = tag
+    return rules
+
+
+def get_transfer_size_subdir_move_out():
+    """命中子目录规则改完名后，是否自动移出到监控目录根部。"""
+    raw = (get_setting("transfer_size_subdir_move_out") or "").strip()
+    if raw == "":
+        raw = DEFAULT_TRANSFER_SIZE_SUBDIR_MOVE_OUT
+    return raw == "1"
 
 
 # ========== 115 助手配置 ==========
@@ -3753,8 +3798,8 @@ def _resolve_cd2_path(base_url, token, monitor_path):
     return None
 
 
-def cd2_refresh_directory(monitor_path):
-    """扫描前通过 CD2 接口强制刷新监控目录缓存。
+def cd2_refresh_directory(monitor_path, extra_subdirs=None):
+    """扫描前通过 CD2 接口强制刷新监控目录缓存（含配置的子目录规则目录）。
 
     网盘服务端转存（TG bot / 网页端）不产生文件事件，CD2 只能看到缓存里的旧列表；
     用 GetSubFiles(forceRefresh=True) 让 CD2 重新拉取 115 目录，随后 os.walk 才能看到新文件。
@@ -3791,6 +3836,27 @@ def cd2_refresh_directory(monitor_path):
             logger.warning("📡 [转存补大小] CD2 刷新目录失败(%s): %s", cd2_path, message or f"grpc-status={status}")
             return False
         logger.info("📡 [转存补大小] 已通过 CD2 强制刷新目录缓存: %s", cd2_path)
+
+        # CD2 刷新父目录不会级联刷新子目录缓存，因此一并刷新已配置的子目录规则目录
+        for sub in (extra_subdirs or []):
+            sub_local = os.path.join(monitor_path, sub)
+            if not os.path.isdir(sub_local):
+                continue
+            sub_cd2_path = f"{cd2_path.rstrip('/')}/{sub}"
+            sub_msg = _pb_string(1, sub_cd2_path) + _pb_bool(2, True)
+            try:
+                sub_status, sub_message, _sub_body = _cd2_grpc_call(
+                    base_url, "GetSubFiles", sub_msg, token=token
+                )
+                if sub_status == 0:
+                    logger.info("📡 [转存补大小] 已通过 CD2 强制刷新子目录缓存: %s", sub_cd2_path)
+                else:
+                    logger.warning(
+                        "📡 [转存补大小] CD2 刷新子目录失败(%s): %s",
+                        sub_cd2_path, sub_message or f"grpc-status={sub_status}",
+                    )
+            except Exception as sub_exc:
+                logger.warning("📡 [转存补大小] CD2 刷新子目录异常(%s): %s", sub_cd2_path, sub_exc)
         return True
     except Exception as exc:
         logger.warning("📡 [转存补大小] CD2 刷新目录异常: %s", exc)
@@ -3803,11 +3869,46 @@ def scan_transfer_size_folder():
         _scan_transfer_size_folder()
 
 
+def _is_subdir_folder_ready_to_move_out(folder_path, custom_tag, min_bytes, pending_state):
+    """检查规则子目录下的某个顶层文件夹是否已全部处理完成、可整体移出。
+
+    要求：文件夹内至少包含 1 个达到最小体积的媒体文件，不存在下载临时文件，
+    且所有达到最小体积的媒体文件都已稳定、已补齐大小标签与自定义标签。
+    """
+    has_any_media = False
+    for dirpath, dirnames, filenames in os.walk(folder_path):
+        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+        for fname in filenames:
+            if fname.startswith("."):
+                continue
+            if fname.lower().endswith(TRANSFER_SIZE_TEMP_SUFFIXES):
+                return False
+            if not _is_transfer_size_media_file(fname):
+                continue
+            fpath = os.path.join(dirpath, fname)
+            try:
+                st = os.stat(fpath)
+            except OSError:
+                return False
+            if int(st.st_size) < min_bytes:
+                continue
+            has_any_media = True
+            if fpath in pending_state:
+                return False
+            if not SIZE_SUFFIX_IDEMPOTENT_RE.search(fname):
+                return False
+            if custom_tag and custom_tag.lower() not in fname.lower():
+                return False
+    return has_any_media
+
+
 def _scan_transfer_size_folder():
     """递归扫描转存目录，为缺少大小标识的媒体文件在原文件名中插入大小标签。
 
-    仅处理单个媒体文件，不改文件夹名。文件需连续两轮扫描 size/mtime 不变
-    （且超过稳定确认时间）才会改名，避免把仍在转存/落盘的文件改坏。
+    - 若配置了「子目录附加标签规则」，命中对应一级子目录的媒体文件会同时插入自定义标签与大小标签。
+    - 若开启「改完名自动移出」，命中子目录规则的单文件会在改名时直接移回监控目录根部；
+      子目录下的电影/剧集文件夹则会在其内部所有媒体文件全部改名完成后整体移回监控目录根部。
+    - 文件需连续两轮扫描 size/mtime 不变（且超过稳定确认时间）才会改名，避免把仍在转存/落盘的文件改坏。
     """
     if not get_transfer_size_enabled():
         return
@@ -3816,9 +3917,13 @@ def _scan_transfer_size_folder():
         logger.warning("转存补大小目录不存在或未配置: %s", monitor_path)
         return
 
-    # 扫描前先让 CD2 强制刷新该目录缓存（网盘服务端转存不产生文件事件，
+    subdir_rules = parse_transfer_size_subdir_tags()
+    move_out = get_transfer_size_subdir_move_out()
+    monitor_path_norm = os.path.normpath(monitor_path)
+
+    # 扫描前先让 CD2 强制刷新该目录及已配置子目录缓存（网盘服务端转存不产生文件事件，
     # 不刷新的话 os.walk 可能读到 CD2 缓存里的旧列表）
-    cd2_refresh_directory(monitor_path)
+    cd2_refresh_directory(monitor_path_norm, extra_subdirs=list(subdir_rules.keys()))
 
     min_bytes = int(get_transfer_size_min_size_mb() * 1024 * 1024)
     stable_seconds = int(get_transfer_size_stable_minutes() * 60)
@@ -3834,16 +3939,29 @@ def _scan_transfer_size_folder():
     size_exclude = get_size_tag_insert_anchor_exclude()
     size_order = get_size_order_vs_custom()
     renamed = 0
+    moved_dirs = 0
 
-    for dirpath, dirnames, filenames in os.walk(monitor_path):
+    for dirpath, dirnames, filenames in os.walk(monitor_path_norm):
         # 跳过隐藏目录，避免扫到 CD2/网盘的内部缓存目录
         dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+        rel_dir = os.path.relpath(dirpath, monitor_path_norm)
+        rel_parts = [] if rel_dir == "." else rel_dir.split(os.sep)
+        matched_subdir = rel_parts[0] if (rel_parts and rel_parts[0] in subdir_rules) else None
+        matched_custom_tag = subdir_rules[matched_subdir] if matched_subdir else ""
+        is_direct_in_rule_subdir = bool(matched_subdir) and len(rel_parts) == 1
+
         for fname in filenames:
             if fname.startswith(".") or not _is_transfer_size_media_file(fname):
                 continue
             if fname.lower().endswith(TRANSFER_SIZE_TEMP_SUFFIXES):
                 continue
-            if SIZE_SUFFIX_IDEMPOTENT_RE.search(fname):
+
+            has_size = bool(SIZE_SUFFIX_IDEMPOTENT_RE.search(fname))
+            has_custom = bool(matched_custom_tag) and (matched_custom_tag.lower() in fname.lower())
+            need_size = not has_size
+            need_custom = bool(matched_custom_tag) and not has_custom
+            need_move_direct = move_out and is_direct_in_rule_subdir
+            if not need_size and not need_custom and not need_move_direct:
                 continue
 
             src_path = os.path.join(dirpath, fname)
@@ -3872,26 +3990,29 @@ def _scan_transfer_size_folder():
                 }
                 continue
 
-            size_suffix = build_size_suffix(size_bytes / GB, enabled=True)
-            if not size_suffix:
-                continue
-            new_name = insert_two_tags(
-                fname, "", size_suffix,
-                custom_mode, custom_anchor,
-                size_mode, size_anchor, size_order,
-                custom_exclude, size_exclude,
-            )
-            if new_name == fname:
-                continue
+            size_suffix = build_size_suffix(size_bytes / GB, enabled=True) if need_size else ""
+            custom_suffix = matched_custom_tag if need_custom else ""
+            if custom_suffix or size_suffix:
+                new_name = insert_two_tags(
+                    fname, custom_suffix, size_suffix,
+                    custom_mode, custom_anchor,
+                    size_mode, size_anchor, size_order,
+                    custom_exclude, size_exclude,
+                )
+            else:
+                new_name = fname
 
-            dst_path = os.path.join(dirpath, new_name)
+            dst_dir = monitor_path_norm if need_move_direct else dirpath
+            dst_path = os.path.join(dst_dir, new_name)
+            if dst_path == src_path:
+                continue
             if os.path.exists(dst_path):
                 logger.warning("转存补大小跳过（目标已存在）: %s", dst_path)
                 continue
             try:
                 os.rename(src_path, dst_path)
             except OSError as exc:
-                logger.warning("转存补大小改名失败: %s -> %s err=%s", src_path, new_name, exc)
+                logger.warning("转存补大小改名失败: %s -> %s err=%s", src_path, dst_path, exc)
                 next_state[src_path] = {
                     "size": size_bytes,
                     "mtime": st.st_mtime,
@@ -3900,11 +4021,45 @@ def _scan_transfer_size_folder():
                 continue
 
             renamed += 1
-            logger.info("🏷️ [转存补大小] %s -> %s", fname, new_name)
+            if need_move_direct:
+                logger.info("🏷️ [转存补大小] %s -> %s（已移出 %s）", fname, new_name, matched_subdir)
+            else:
+                logger.info("🏷️ [转存补大小] %s -> %s", fname, new_name)
+
+    # 开启「改完名自动移出」时，检查规则子目录下的电影/剧集文件夹：内部全部处理完毕后整体移回监控目录根部
+    if move_out and subdir_rules:
+        for rule_subdir, rule_tag in subdir_rules.items():
+            rule_root = os.path.join(monitor_path_norm, rule_subdir)
+            if not os.path.isdir(rule_root):
+                continue
+            try:
+                entries = os.listdir(rule_root)
+            except OSError as exc:
+                logger.warning("转存补大小读取规则子目录失败: %s err=%s", rule_root, exc)
+                continue
+            for entry in entries:
+                if entry.startswith("."):
+                    continue
+                entry_path = os.path.join(rule_root, entry)
+                if not os.path.isdir(entry_path):
+                    continue
+                if not _is_subdir_folder_ready_to_move_out(entry_path, rule_tag, min_bytes, next_state):
+                    continue
+                dst_entry = os.path.join(monitor_path_norm, entry)
+                if os.path.exists(dst_entry):
+                    logger.warning("转存补大小移出目录跳过（目标已存在）: %s", dst_entry)
+                    continue
+                try:
+                    os.rename(entry_path, dst_entry)
+                except OSError as exc:
+                    logger.warning("转存补大小移出目录失败: %s -> %s err=%s", entry_path, dst_entry, exc)
+                    continue
+                moved_dirs += 1
+                logger.info("📦 [转存补大小] 已移出文件夹: %s/%s -> %s", rule_subdir, entry, entry)
 
     _save_transfer_size_state(next_state)
-    if renamed:
-        logger.info("转存补大小本轮完成，共处理 %s 个文件", renamed)
+    if renamed or moved_dirs:
+        logger.info("转存补大小本轮完成，共处理 %s 个文件，移出 %s 个文件夹", renamed, moved_dirs)
 
 
 def apply_transfer_size_scheduler():
@@ -4896,6 +5051,8 @@ def get_system_settings():
             "transfer_size_cd2_url": get_transfer_size_cd2_url(),
             "transfer_size_cd2_username": get_transfer_size_cd2_username(),
             "transfer_size_cd2_password": get_transfer_size_cd2_password(),
+            "transfer_size_subdir_tags": get_transfer_size_subdir_tags(),
+            "transfer_size_subdir_move_out": get_transfer_size_subdir_move_out(),
         }
     )
 
@@ -5036,6 +5193,14 @@ def save_system_settings():
         if "transfer_size_cd2_password" in payload
         else get_transfer_size_cd2_password()
     )
+    transfer_size_subdir_tags = (
+        (payload.get("transfer_size_subdir_tags") or "").strip()
+        if "transfer_size_subdir_tags" in payload
+        else get_transfer_size_subdir_tags()
+    )
+    transfer_size_subdir_move_out = parse_bool(
+        payload.get("transfer_size_subdir_move_out"), default=get_transfer_size_subdir_move_out()
+    )
 
     if not auth_username:
         return jsonify({"error": "账号不能为空"}), 400
@@ -5127,6 +5292,10 @@ def save_system_settings():
             _CD2_TOKEN_CACHE["key"], _CD2_TOKEN_CACHE["token"] = None, None
     if "transfer_size_cd2_password" in payload:
         set_setting("transfer_size_cd2_password", transfer_size_cd2_password)
+    if "transfer_size_subdir_tags" in payload:
+        set_setting("transfer_size_subdir_tags", transfer_size_subdir_tags)
+    if "transfer_size_subdir_move_out" in payload:
+        set_setting("transfer_size_subdir_move_out", "1" if transfer_size_subdir_move_out else "0")
     normalized = apply_upload_scheduler(upload_cron_expr)
     if any(k in payload for k in transfer_keys):
         apply_transfer_size_scheduler()
